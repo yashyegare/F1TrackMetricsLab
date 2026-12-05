@@ -7,20 +7,33 @@
 
 import { interpolateSample } from './telemetryProject';
 import { isDrsOpen } from './drsStatus';
+import type { ProjectedSample } from '../domain/telemetryTypes';
+
+type TimedSample = ProjectedSample & { elapsed: number };
+type NumericKey = 'elapsed' | 'speed';
+
+export interface DeltaPoint { progress: number; distance: string; delta: number; refSpeed: number | null; compSpeed: number | null }
+export interface GForcePoint { progress: number; gLong: number; gLat: number; speed: number }
+export interface TraceStack {
+  speedTrace: Array<{ progress: number; distance: string; carA: number; carB: number }>;
+  throttleBrakeTrace: Array<{ progress: number; distance: string; throttleA: number; brakeA: number; throttleB: number; brakeB: number }>;
+  gearTrace: Array<{ progress: number; distance: string; gearA: number; gearB: number; drsA: number; drsB: number }>;
+  rpmTrace: Array<{ progress: number; distance: string; rpmA: number; rpmB: number }>;
+}
 
 // ---- Time Delta ----
 
-function appendElapsedTimes(telemetry) {
+function appendElapsedTimes(telemetry: ProjectedSample[] | null | undefined): TimedSample[] {
   if (!telemetry || !telemetry.length) return [];
-  const startTime = new Date(telemetry[0].date).getTime();
-  return telemetry.map(point => ({
+  const startTime = new Date(telemetry[0].date ?? NaN).getTime();
+  return telemetry.map((point): TimedSample => ({
     ...point,
     progress: point.lapProgress ?? point.progress,
-    elapsed: (new Date(point.date).getTime() - startTime) / 1000,
+    elapsed: (new Date(point.date ?? NaN).getTime() - startTime) / 1000,
   }));
 }
 
-function interpolateValue(telemetry, targetProgress, key) {
+function interpolateValue(telemetry: TimedSample[], targetProgress: number, key: NumericKey): number | null {
   const idx = telemetry.findIndex(p => p.progress >= targetProgress);
   if (idx === -1) return null;
   if (idx === 0) return telemetry[0][key];
@@ -36,12 +49,12 @@ function interpolateValue(telemetry, targetProgress, key) {
  * Calculate time delta between two laps across normalized distance.
  * Negative delta means comparison car is faster (ahead).
  */
-export function calculateTimeDelta(referenceLap, comparisonLap, resolution = 500) {
+export function calculateTimeDelta(referenceLap: ProjectedSample[] | null | undefined, comparisonLap: ProjectedSample[] | null | undefined, resolution = 500): DeltaPoint[] {
   const ref = appendElapsedTimes(referenceLap);
   const comp = appendElapsedTimes(comparisonLap);
   if (ref.length === 0 || comp.length === 0) return [];
 
-  const deltaTrace = [];
+  const deltaTrace: DeltaPoint[] = [];
   for (let i = 0; i <= resolution; i++) {
     const progress = i / resolution;
     const timeRef = interpolateValue(ref, progress, 'elapsed');
@@ -66,10 +79,10 @@ export function calculateTimeDelta(referenceLap, comparisonLap, resolution = 500
  * Longitudinal: rate of speed change
  * Lateral: v² × curvature / g
  */
-export function calculateGForces(telemetry, trackPoints, resolution = 500) {
+export function calculateGForces(telemetry: ProjectedSample[] | null | undefined, _trackPoints?: unknown, resolution = 500): GForcePoint[] {
   if (!telemetry || telemetry.length < 2) return [];
 
-  const gForces = [];
+  const gForces: GForcePoint[] = [];
   for (let i = 0; i <= resolution; i++) {
     const progress = i / resolution;
     const sample = interpolateSample(telemetry, progress);
@@ -105,18 +118,18 @@ export function calculateGForces(telemetry, trackPoints, resolution = 500) {
  * Returns { speedTrace, throttleBrakeTrace, gearTrace } all aligned to
  * a common progress axis.
  */
-export function prepareTraceStack(primaryProjected, secondaryProjected, resolution = 500) {
-  primaryProjected = primaryProjected?.map(point => ({...point,progress:point.lapProgress ?? point.progress}));
-  secondaryProjected = secondaryProjected?.map(point => ({...point,progress:point.lapProgress ?? point.progress}));
-  const speedTrace = [];
-  const throttleBrakeTrace = [];
-  const gearTrace = [];
-  const rpmTrace = [];
+export function prepareTraceStack(primaryInput: ProjectedSample[] | null | undefined, secondaryInput: ProjectedSample[] | null | undefined, resolution = 500): TraceStack {
+  const primaryProjected = primaryInput?.map(point => ({...point,progress:point.lapProgress ?? point.progress}));
+  const secondaryProjected = secondaryInput?.map(point => ({...point,progress:point.lapProgress ?? point.progress}));
+  const speedTrace: TraceStack['speedTrace'] = [];
+  const throttleBrakeTrace: TraceStack['throttleBrakeTrace'] = [];
+  const gearTrace: TraceStack['gearTrace'] = [];
+  const rpmTrace: TraceStack['rpmTrace'] = [];
 
   for (let i = 0; i <= resolution; i++) {
     const progress = i / resolution;
-    const p = primaryProjected?.length > 0 ? interpolateSample(primaryProjected, progress) : null;
-    const s = secondaryProjected?.length > 0 ? interpolateSample(secondaryProjected, progress) : null;
+    const p = primaryProjected?.length ? interpolateSample(primaryProjected, progress) : null;
+    const s = secondaryProjected?.length ? interpolateSample(secondaryProjected, progress) : null;
 
     speedTrace.push({
       progress,

@@ -34,7 +34,7 @@ This is the core differentiator of the project. Here's the exact flow:
 ### 1. Circuit Selection → OpenF1 Session Lookup
 
 - User picks Circuit A + Circuit B (any of 40 circuits)
-- `openf1.js` maps our circuit IDs (e.g. `us-2012`) to OpenF1 names (e.g. `Austin`) via a `CIRCUIT_MAP`
+- `openf1.ts` maps our circuit IDs (e.g. `us-2012`) to OpenF1 names (e.g. `Austin`) via a `CIRCUIT_MAP`
 - Calls `GET https://api.openf1.org/v1/sessions?year=2024&circuit_short_name=Austin`
 - Finds the Qualifying session (or falls back to Race)
 
@@ -56,7 +56,7 @@ This is the core differentiator of the project. Here's the exact flow:
 
 - Our track coordinates are lon/lat → local meters (via Haversine projection)
 - OpenF1's coordinates are in an arbitrary local system with unknown origin/rotation
-- `telemetryProject.js` normalizes both to unit-box scale, then brute-force searches 0–360° in 1° steps (both normal and mirrored orientations), then refines ±5° at 0.1° steps
+- `telemetryProject.ts` normalizes both to unit-box scale, then brute-force searches 0–360° in 1° steps (both normal and mirrored orientations), then refines ±5° at 0.1° steps
 - For each candidate rotation, it finds the average nearest-point distance from OpenF1 samples to our polyline
 - Best rotation wins → each OpenF1 sample gets a `progress` value (0–1) along our track
 
@@ -191,7 +191,7 @@ This is the core differentiator of the project. Here's the exact flow:
 ```
 src/
 ├── App.jsx                     # Main app, sidebar, deep links, keyboard shortcuts
-├── store.js                    # Zustand store (mode, selectedId, filters, persistence)
+├── store.ts                    # Zustand store (mode, selectedId, filters, persistence)
 ├── index.css                   # Dark F1-themed styling (~1800 lines)
 ├── data/
 │   └── circuits.json           # 40 circuits (minified, 128KB) with geometry, metadata,
@@ -212,9 +212,9 @@ src/
 ├── utils/
 │   ├── geometry.js             # Lat/lon projection, path interpolation
 │   ├── track3d.js              # Scene coordinates, corner detection
-│   ├── telemetryProject.js     # OpenF1 → track alignment via rotation search
-│   ├── telemetryAnalysis.js    # Time delta, G-forces, trace preparation
-│   ├── openf1.js               # OpenF1 API client with IndexedDB cache
+│   ├── telemetryProject.ts     # OpenF1 → track alignment via rotation search
+│   ├── telemetryAnalysis.ts    # Time delta, G-forces, trace preparation
+│   ├── openf1.ts               # Typed OpenF1 helpers over the cached API client
 │   ├── ribbonCache.js          # Session-level geometry cache
 │   ├── drsDetect.js            # DRS zone detection from track geometry
 │   └── types.js                # JSDoc typedefs for all data shapes

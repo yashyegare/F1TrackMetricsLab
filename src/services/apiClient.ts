@@ -1,12 +1,22 @@
 import { get, set, del, keys } from 'idb-keyval';
-import { validateResponse, type ApiRow } from '../domain/openf1Schema';
+import { validateResponse, type ApiRow, type Endpoint, type RowOf } from '../domain/openf1Schema';
 
 const BASE = 'https://api.openf1.org/v1';
 const PREFIX = 'openf1_v2_';
 const TTL = 7 * 24 * 60 * 60 * 1000;
 const MAX_BYTES = 20 * 1024 * 1024;
 const MAX_ENTRIES = 64;
+// Hot in-memory layer in front of IndexedDB. Re-opening a circuit, toggling
+// a driver back or remounting a panel is then answered without an IndexedDB
+// read or a second schema validation. Bounded by entries, bytes and time so a
+// long session never holds more than a few laps of telemetry or stale rows.
+const MEMORY_TTL = 10 * 60 * 1000;
+const MEMORY_MAX_BYTES = 24 * 1024 * 1024;
+const MEMORY_MAX_ENTRIES = 48;
 type CacheEntry = { data:ApiRow[]; ts:number; bytes:number };
+type MemoryEntry = { data:ApiRow[]; expires:number; bytes:number };
+const memory = new Map<string,MemoryEntry>();
+let memoryBytes = 0;
 type Job = { controller:AbortController; consumers:number; promise:Promise<ApiRow[]> };
 const pending = new Map<string,Job>();
 let writes = Promise.resolve();
@@ -19,16 +29,45 @@ export function cacheKey(endpoint:string, params:Record<string,unknown>) {
 export function oldestFirst(entries:Array<[string,CacheEntry]>) {
   return [...entries].sort((a,b) => a[1].ts-b[1].ts);
 }
+const estimateBytes = (data:ApiRow[]) => JSON.stringify(data).length*2;
+function dropMemory(key:string) {
+  const entry = memory.get(key);
+  if (!entry) return;
+  memory.delete(key);
+  memoryBytes -= entry.bytes;
+}
+function readMemory(key:string) {
+  const entry = memory.get(key);
+  if (!entry) return null;
+  if (entry.expires <= Date.now()) { dropMemory(key); return null; }
+  // Map preserves insertion order: re-inserting marks this key most recent.
+  memory.delete(key); memory.set(key,entry);
+  return entry.data;
+}
+function writeMemory(key:string, data:ApiRow[], bytes:number, storedAt = Date.now()) {
+  if (bytes > MEMORY_MAX_BYTES) return;
+  dropMemory(key);
+  // Never outlive the persistent copy the rows came from.
+  memory.set(key,{data,bytes,expires:Math.min(Date.now()+MEMORY_TTL,storedAt+TTL)});
+  memoryBytes += bytes;
+  while (memory.size > MEMORY_MAX_ENTRIES || memoryBytes > MEMORY_MAX_BYTES) {
+    const oldest = memory.keys().next().value;
+    if (oldest === undefined) break;
+    dropMemory(oldest);
+  }
+}
+/** Empties the in-memory layer (tests, or after a manual data reset). */
+export function clearMemoryCache() { memory.clear(); memoryBytes = 0; }
+export function memoryCacheStats() { return { entries:memory.size, bytes:memoryBytes }; }
 async function readCache(key:string, endpoint:string) {
   try {
     const item = await get<CacheEntry>(key);
     if (!item) return null;
     if (Date.now()-item.ts > TTL) { await del(key); return null; }
-    return validateResponse(endpoint,item.data);
+    return { data:validateResponse(endpoint,item.data), bytes:item.bytes || estimateBytes(item.data), ts:item.ts };
   } catch { return null; }
 }
-async function writeCache(key:string, data:ApiRow[]) {
-  const bytes = JSON.stringify(data).length*2;
+async function writeCache(key:string, data:ApiRow[], bytes:number) {
   if (bytes > MAX_BYTES) return;
   const write = async () => {
     try {
@@ -87,9 +126,13 @@ async function download(endpoint:string,params:Record<string,unknown>,signal:Abo
 
 // Each subscriber can cancel independently. Only the last cancellation stops
 // a shared network request, so comparing two drivers never cancels its sibling.
+export function fetchAPI<E extends Endpoint>(endpoint:E,params?:Record<string,unknown>,signal?:AbortSignal):Promise<RowOf<E>[]>;
+export function fetchAPI(endpoint:string,params?:Record<string,unknown>,signal?:AbortSignal):Promise<ApiRow[]>;
 export function fetchAPI(endpoint:string,params:Record<string,unknown> = {},signal?:AbortSignal):Promise<ApiRow[]> {
   if (signal?.aborted) return Promise.reject(abortError());
   const key = cacheKey(endpoint,params);
+  const hot = readMemory(key);
+  if (hot) return Promise.resolve(hot);
   let job = pending.get(key);
   if (!job) {
     const controller = new AbortController();
@@ -98,9 +141,11 @@ export function fetchAPI(endpoint:string,params:Record<string,unknown> = {},sign
     job.promise = (async () => {
       const cached = await readCache(key,endpoint);
       if (controller.signal.aborted) throw abortError();
-      if (cached) return cached;
+      if (cached) { writeMemory(key,cached.data,cached.bytes,cached.ts); return cached.data; }
       const data = await download(endpoint,params,controller.signal);
-      await writeCache(key,data);
+      const bytes = estimateBytes(data);
+      writeMemory(key,data,bytes);
+      await writeCache(key,data,bytes);
       return data;
     })().finally(() => { if (pending.get(key) === current) pending.delete(key); });
     pending.set(key,job);
