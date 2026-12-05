@@ -1,10 +1,11 @@
-import { useGraphicsQuality } from '../hooks/useGraphicsQuality';
 import React, { useMemo, useRef } from 'react';
-import { Canvas, useFrame } from '@react-three/fiber';
-import { OrbitControls, Line, Grid, ContactShadows, Html } from '@react-three/drei';
+import { useFrame } from '@react-three/fiber';
+import { OrbitControls, Line, Html } from '@react-three/drei';
 import * as THREE from 'three';
 import { getCachedEdges, getCachedRibbonGeometry } from '../utils/ribbonCache';
-import { detectStraights } from '../utils/drsDetect';
+import { buildCumulativeDist3D, interpolateAlongPath3D as interpolateOnPath } from '../utils/path3d';
+import { useDrsLines, useFramingCamera } from '../hooks/useSceneSetup';
+import { SceneCanvas, SceneLights, SceneFloor } from './scene/SceneStage';
 
 // --- Normalizes two sets of scene coords so they fit inside the same bounding box ---
 
@@ -23,42 +24,10 @@ function normalizePoints(pts) {
   return pts.map(([x, z]) => [(x - cx) * scale, (z - cz) * scale]);
 }
 
-// --- 3D cumulative distances for animation along normalized track ---
-
-function buildCumulativeDist3D(points, elevation) {
-  const cumulative = [0];
-  let total = 0;
-  for (let i = 1; i < points.length; i++) {
-    const dx = points[i][0] - points[i - 1][0];
-    const dy = (elevation[i] ?? 0) - (elevation[i - 1] ?? 0);
-    const dz = points[i][1] - points[i - 1][1];
-    total += Math.hypot(dx, dy, dz);
-    cumulative.push(total);
-  }
-  const dx = points[0][0] - points[points.length - 1][0];
-  const dy = (elevation[0] ?? 0) - (elevation[points.length - 1] ?? 0);
-  const dz = points[0][1] - points[points.length - 1][1];
-  total += Math.hypot(dx, dy, dz);
-  return { cumulative, total };
-}
-
-function interpolateAlongPath3D(points, elevation, cumulative, total, ratio) {
-  if (points.length === 0 || total === 0) return [0, 0, 0];
-  const targetDist = (((ratio % 1) + 1) % 1) * total;
-  let i = 1;
-  while (i < cumulative.length && cumulative[i] < targetDist) i++;
-  if (i >= points.length) i = points.length - 1;
-  const prev = points[i - 1];
-  const curr = points[i];
-  const segStart = cumulative[i - 1];
-  const segEnd = cumulative[i];
-  const segLen = segEnd - segStart || 1;
-  const segRatio = Math.min(1, Math.max(0, (targetDist - segStart) / segLen));
-  const x = prev[0] + (curr[0] - prev[0]) * segRatio;
-  const y0 = (elevation[i - 1] ?? 0) + ((elevation[i] ?? 0) - (elevation[i - 1] ?? 0)) * segRatio;
-  const z = prev[1] + (curr[1] - prev[1]) * segRatio;
-  return [x, y0 + 0.003, z];
-}
+// The overlay is normalized to a unit-sized box, so its car lift is tiny.
+const CAR_LIFT = 0.003;
+const interpolateAlongPath3D = (points, elevation, cumulative, total, ratio) =>
+  interpolateOnPath(points, elevation, cumulative, total, ratio, CAR_LIFT);
 
 // --- Interpolate speed from telemetry at a given progress ---
 
@@ -383,33 +352,7 @@ function OverlayTrack({ detail, color, opacity, showCorners, altitude, circuitId
   const diag = Math.hypot(width, depth) || 1;
   const poleHeight = Math.min(Math.max(diag * 0.02, 0.008), 0.04);
 
-  // DRS zone detection on normalized points
-  const drsSegments = useMemo(() => {
-    if (drsZones <= 0) return [];
-    return detectStraights(normalizedPoints, drsZones);
-  }, [normalizedPoints, drsZones]);
-
-  const drsLines = useMemo(() => {
-    if (drsSegments.length === 0) return [];
-    return drsSegments
-      .filter(s => s.drs)
-      .map(seg => {
-        const pts = [];
-        if (seg.start <= seg.end) {
-          for (let i = seg.start; i <= seg.end; i++) {
-            pts.push([normalizedPoints[i][0], (elevation[i] ?? 0) + 0.004, normalizedPoints[i][1]]);
-          }
-        } else {
-          for (let i = seg.start; i < normalizedPoints.length; i++) {
-            pts.push([normalizedPoints[i][0], (elevation[i] ?? 0) + 0.004, normalizedPoints[i][1]]);
-          }
-          for (let i = 0; i <= seg.end; i++) {
-            pts.push([normalizedPoints[i][0], (elevation[i] ?? 0) + 0.004, normalizedPoints[i][1]]);
-          }
-        }
-        return pts;
-      });
-  }, [drsSegments, normalizedPoints, elevation]);
+  const drsLines = useDrsLines(normalizedPoints, elevation, drsZones, 0.004);
 
   // Cumulative distances for animation
   const { cumulative, total } = useMemo(
@@ -510,31 +453,13 @@ function OverlayTrack({ detail, color, opacity, showCorners, altitude, circuitId
 // --- Main overlay scene ---
 
 export default function OverlayScene({ primaryDetail, secondaryDetail, primaryAltitude, secondaryAltitude, primaryId, secondaryId, primaryDrsZones, secondaryDrsZones, animSpeed, animPaused, showLabels, showTrackA, showTrackB, syncMode, seaLevelMode, sharedProgressRef, primaryTelemetry, secondaryTelemetry, gapRef }) {
-  const graphics = useGraphicsQuality();
+  // Both tracks are normalized to a unit box, so the overlay frames a fixed size.
   const diag = 1.4;
-
-  const camera = useMemo(() => {
-    const fovDeg = 42;
-    const distance = (diag / 2) * 1.25 / Math.sin((fovDeg / 2) * (Math.PI / 180));
-    const dir = new THREE.Vector3(0.5, 0.8, 0.5).normalize().multiplyScalar(distance);
-    return {
-      position: [dir.x, dir.y, dir.z],
-      fov: fovDeg,
-      near: 0.01,
-      far: distance * 20,
-      distance,
-    };
-  }, []);
+  const camera = useFramingCamera(diag, 0.01);
 
   return (
-    <Canvas
-      dpr={[1, graphics.maxDpr]}
-      gl={{ preserveDrawingBuffer: true }}
-      camera={{ position: camera.position, fov: camera.fov, near: camera.near, far: camera.far }}
-    >
-      <ambientLight intensity={0.55} />
-      <directionalLight position={[diag * 0.6, diag * 0.9, diag * 0.35]} intensity={1.15} />
-      <directionalLight position={[-diag * 0.5, diag * 0.4, -diag * 0.4]} intensity={0.35} />
+    <SceneCanvas camera={camera}>
+      <SceneLights diag={diag} />
 
       {showTrackA && (
         <OverlayTrack
@@ -579,20 +504,7 @@ export default function OverlayScene({ primaryDetail, secondaryDetail, primaryAl
         />
       )}
 
-      <Grid
-        position={[0, -0.02, 0]}
-        args={[diag * 3, diag * 3]}
-        cellSize={diag * 0.05}
-        cellThickness={0.5}
-        cellColor="#242428"
-        sectionSize={diag * 0.25}
-        sectionThickness={1}
-        sectionColor="#3a3a42"
-        fadeDistance={diag * 2.6}
-        fadeStrength={1.2}
-        infiniteGrid
-      />
-      {graphics.shadows && <ContactShadows position={[0, -0.015, 0]} opacity={0.4} scale={diag * 2.4} blur={2.2} far={diag * 0.6} />}
+      <SceneFloor diag={diag} gridY={-0.02} shadowY={-0.015} shadowOpacity={0.4} />
 
       <SyncProgressDriver sharedProgressRef={sharedProgressRef} animSpeed={animSpeed} animPaused={animPaused} syncMode={syncMode} primaryTelemetry={primaryTelemetry} lengthMeters={primaryDetail.lengthMeters} />
 
@@ -604,7 +516,7 @@ export default function OverlayScene({ primaryDetail, secondaryDetail, primaryAl
         maxDistance={camera.distance * 2.4}
         target={[0, 0, 0]}
       />
-    </Canvas>
+    </SceneCanvas>
   );
 }
 

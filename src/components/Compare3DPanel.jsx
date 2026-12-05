@@ -1,5 +1,5 @@
 import React, { Suspense, useMemo, useState, useRef, useCallback, useEffect } from 'react';
-import Track3D from './Track3D.jsx';
+import TrackStatCard from './TrackStatCard.jsx';
 import { getTrackDetail } from '../utils/track3d';
 import { isTelemetryAvailable } from '../utils/openf1';
 import { useTelemetryForCircuit } from '../hooks/useTelemetryForCircuit';
@@ -10,117 +10,6 @@ import WeatherChip from './WeatherChip';
 
 const Overlay3DPanel = React.lazy(() => import('./Overlay3DPanel.jsx'));
 
-function fmtLen(m, unit) {
-  if (m == null) return '—';
-  const km = m / 1000;
-  return unit === 'imperial' ? `${(km * 0.621371).toFixed(2)} mi` : `${km.toFixed(3)} km`;
-}
-function fmtAlt(m, unit) {
-  if (m == null) return '—';
-  return unit === 'imperial' ? `${(m * 3.28084).toFixed(0)} ft` : `${m} m`;
-}
-
-function StatCard({ circuit, detail, color, unit, sharedCameraRef, instanceId, animSpeed, animPaused, canvasRef, telemetry, telemetryLoading, loadStep, telemetryError, sharedProgressRef }) {
-  return (
-    <div className="track3d-card">
-      <div className="track3d-canvas-wrap-outer" style={{ borderColor: color }}>
-        <Track3D
-          detail={detail}
-          accentColor={color}
-          height={380}
-          altitude={circuit.altitude}
-          circuitId={circuit.id}
-          drsZones={circuit.drsZones || 0}
-          sharedCameraRef={sharedCameraRef}
-          instanceId={instanceId}
-          animSpeed={animSpeed}
-          animPaused={animPaused}
-          canvasRef={canvasRef}
-          telemetry={telemetry}
-          sharedProgressRef={sharedProgressRef}
-        />
-      </div>
-      <p className="track3d-caption">Drag to rotate · Scroll or pinch to zoom · Click an inferred corner to focus. Green sections mark inferred straights, not verified DRS locations.</p>
-
-      <h3 className="track3d-title">{circuit.name}</h3>
-      <p className="compare-location">{circuit.location}</p>
-
-      {telemetry && (
-        <div className="telemetry-badge">
-          <span className="telemetry-badge-dot" />
-          Real telemetry — {telemetry.session.name} {telemetry.session.year}
-        </div>
-      )}
-      {telemetryError && !telemetryLoading && (
-        <div className="telemetry-badge error">
-          <span className="telemetry-badge-dot error" />
-          {telemetryError}
-        </div>
-      )}
-      {telemetryLoading && (
-        <div className="telemetry-badge loading">
-          <span className="telemetry-badge-dot loading" />
-          {loadStep || 'Fetching telemetry…'}
-        </div>
-      )}
-
-      <details className="lab-track-statistics" open={window.innerWidth > 768}><summary>Circuit details</summary>
-      <div className="track3d-stats">
-        <div>
-          <span className="label">Length</span>
-          <span className="value">{fmtLen(detail.lengthMeters, unit)}</span>
-        </div>
-        <div>
-          <span className="label">Corners (approx.)</span>
-          <span className="value">{detail.corners.length}</span>
-        </div>
-        <div>
-          <span className="label">Direction</span>
-          <span className="value">{detail.direction}</span>
-        </div>
-        <div>
-          <span className="label">Longest straight</span>
-          <span className="value">{fmtLen(detail.longestStraightMeters, unit)}</span>
-        </div>
-        <div>
-          <span className="label">Opened</span>
-          <span className="value">{circuit.opened ?? '—'}</span>
-        </div>
-        <div>
-          <span className="label">Altitude</span>
-          <span className="value">{fmtAlt(circuit.altitude, unit)}</span>
-        </div>
-        {circuit.drsZones > 0 && (
-          <div>
-            <span className="label">Archived DRS count</span>
-            <span className="value">{circuit.drsZones}</span>
-          </div>
-        )}
-        {circuit.lapRecord && (
-          <div style={{ gridColumn: '1 / -1' }}>
-            <span className="label">Archived lap record</span>
-            <span className="value" style={{ fontSize: '12px' }}>{circuit.lapRecord.time} {circuit.lapRecord.driver} ({circuit.lapRecord.year})</span>
-          </div>
-        )}
-        {telemetry && telemetry.lap && (
-          <div style={{ gridColumn: '1 / -1' }}>
-            <span className="label">Telemetry Lap</span>
-            <span className="value" style={{ fontSize: '12px', color: '#00ff88' }}>
-              {formatLapDuration(telemetry.lap.duration)} {telemetry.lap.driverName || 'Driver #' + telemetry.lap.driver}
-            </span>
-          </div>
-        )}
-      </div>
-      </details>
-    </div>
-  );
-}
-
-function formatLapDuration(seconds) {
-  const mins = Math.floor(seconds / 60);
-  const secs = (seconds % 60).toFixed(3);
-  return `${mins}:${secs.padStart(6, '0')}`;
-}
 
 /**
  * Given qualifying data and a driver number, find that driver's fastest lap
@@ -459,7 +348,7 @@ export default function Compare3DPanel({ primary, secondary, unit = 'metric', in
 
         {viewMode === 'sidebyside' ? (
           <div className="compare3d-panel">
-            <StatCard
+            <TrackStatCard
               key={`A-${cameraReset}`}
               circuit={primary} detail={primaryDetail} color="#e10600" unit={unit}
               sharedCameraRef={sharedCameraRef} instanceId="A"
@@ -468,7 +357,7 @@ export default function Compare3DPanel({ primary, secondary, unit = 'metric', in
               telemetry={primaryTelemetry} telemetryLoading={primaryLoading} loadStep={primaryLoadStep} telemetryError={primaryError}
               sharedProgressRef={sharedProgressRef}
             />
-            <StatCard
+            <TrackStatCard
               key={`B-${cameraReset}`}
               circuit={secondary} detail={secondaryDetail} color="#00a3ff" unit={unit}
               sharedCameraRef={sharedCameraRef} instanceId="B"
