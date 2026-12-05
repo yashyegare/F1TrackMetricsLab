@@ -16,5 +16,6 @@ export default [
       '@typescript-eslint/no-unused-vars':['error',{argsIgnorePattern:'^_',varsIgnorePattern:'^React$',caughtErrorsIgnorePattern:'^_'}]
     }
   },
-  {files:['src/**/*.{ts,tsx}'],rules:{'no-undef':'off'}}
+  // TypeScript itself rejects real redeclarations; the core rule misreads overloads.
+  {files:['src/**/*.{ts,tsx}'],rules:{'no-undef':'off','no-redeclare':'off'}}
 ];

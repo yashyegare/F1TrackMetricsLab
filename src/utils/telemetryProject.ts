@@ -11,10 +11,25 @@
 
 import { projectToLocalMeters } from './geometry.js';
 import { isDrsOpen } from './drsStatus.js';
+import type { Alignment, InterpolatedSample, ProjectedSample, TelemetryBin } from '../domain/telemetryTypes';
+
+type Point = [number, number];
+/** The fields projectTelemetry reads from each joined telemetry sample. */
+export interface TelemetryInput {
+  x: number;
+  y: number;
+  z?: number | null;
+  date?: string;
+  speed: number;
+  throttle: number;
+  brake: number;
+  drs: number;
+  gear: number;
+}
 
 // ---- Path utilities ----
 
-function cumulativeLengths(points) {
+function cumulativeLengths(points: Point[]): number[] {
   const cum = [0];
   for (let i = 1; i < points.length; i++) {
     const dx = points[i][0] - points[i - 1][0];
@@ -24,13 +39,13 @@ function cumulativeLengths(points) {
   return cum;
 }
 
-function rotatePoints(points, angle) {
+function rotatePoints(points: Point[], angle: number): Point[] {
   const cos = Math.cos(angle);
   const sin = Math.sin(angle);
   return points.map(([x, y]) => [x * cos - y * sin, x * sin + y * cos]);
 }
 
-function translateToOrigin(points) {
+function translateToOrigin(points: Point[]): Point[] {
   const xs = points.map(p => p[0]);
   const ys = points.map(p => p[1]);
   const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
@@ -38,7 +53,7 @@ function translateToOrigin(points) {
   return points.map(([x, y]) => [x - cx, y - cy]);
 }
 
-function normalizeScale(points) {
+function normalizeScale(points: Point[]): Point[] {
   const xs = points.map(p => p[0]);
   const ys = points.map(p => p[1]);
   const rangeX = Math.max(...xs) - Math.min(...xs) || 1;
@@ -47,7 +62,7 @@ function normalizeScale(points) {
   return points.map(([x, y]) => [x * scale, y * scale]);
 }
 
-function nearestPointOnPolyline(query, points, cumLengths, totalLen) {
+function nearestPointOnPolyline(query: Point, points: Point[], cumLengths: number[], totalLen: number) {
   let bestDist = Infinity;
   let bestT = 0;
 
@@ -58,7 +73,7 @@ function nearestPointOnPolyline(query, points, cumLengths, totalLen) {
     const dy = qy - py;
     const lenSq = dx * dx + dy * dy;
 
-    let t;
+    let t: number;
     if (lenSq < 1e-10) {
       t = 0;
     } else {
@@ -86,8 +101,8 @@ function nearestPointOnPolyline(query, points, cumLengths, totalLen) {
  * Find the best rotation angle that aligns OpenF1 points to our track.
  * Uses a coarse-to-fine search: 360 steps, then refine around the best.
  */
-function findBestRotation(trackNorm, openf1Norm, trackCum, trackTotal) {
-  function searchAngle(points, startDeg, endDeg, step) {
+function findBestRotation(trackNorm: Point[], openf1Norm: Point[], trackCum: number[], trackTotal: number): Alignment {
+  function searchAngle(points: Point[], startDeg: number, endDeg: number, step: number) {
     let best = { angle: 0, avgDist: Infinity };
     for (let deg = startDeg; deg < endDeg; deg += step) {
       const angle = (deg * Math.PI) / 180;
@@ -111,10 +126,10 @@ function findBestRotation(trackNorm, openf1Norm, trackCum, trackTotal) {
   const normal = searchAngle(openf1Norm, 0, 360, 1);
 
   // Coarse search on mirrored (y-negated) orientation
-  const mirrored = openf1Norm.map(([x, y]) => [x, -y]);
+  const mirrored = openf1Norm.map(([x, y]): Point => [x, -y]);
   const mirrorResult = searchAngle(mirrored, 0, 360, 1);
 
-  let bestPoints, coarseAngle;
+  let bestPoints: Point[], coarseAngle: number;
   if (mirrorResult.avgDist < normal.avgDist) {
     bestPoints = mirrored;
     coarseAngle = mirrorResult.angle;
@@ -131,20 +146,22 @@ function findBestRotation(trackNorm, openf1Norm, trackCum, trackTotal) {
 
 /**
  * Project OpenF1 telemetry onto our track path.
- *
- * @param {Array} trackCoords - Our circuit coordinates [[lon, lat], ...]
- * @param {Array} openf1Telemetry - [{ x, y, z, speed, throttle, brake, drs, gear }]
- * @returns {{ projected: Array, alignment: { angle, avgDistance } }}
+
+ * trackCoords are our circuit's [lon, lat] pairs; openf1Telemetry is the
+ * joined trace from getLapTelemetry.
  */
-export function projectTelemetry(trackCoords, openf1Telemetry) {
+export function projectTelemetry(
+  trackCoords: Point[] | null | undefined,
+  openf1Telemetry: TelemetryInput[] | null | undefined,
+): { projected: ProjectedSample[]; alignment: Alignment | null } {
   if (!trackCoords?.length || !openf1Telemetry?.length) return { projected: [], alignment: null };
 
   // 1. Convert our track to local meters, then normalize
-  const trackMeters = projectToLocalMeters(trackCoords);
+  const trackMeters = projectToLocalMeters(trackCoords) as Point[];
   const trackNorm = normalizeScale(translateToOrigin(trackMeters));
 
   // 2. Extract OpenF1 x,y as 2D horizontal ground-plane points (z is elevation)
-  const openf1Points = openf1Telemetry.map(d => [d.x, d.y]);
+  const openf1Points = openf1Telemetry.map((d): Point => [d.x, d.y]);
   const traveled = cumulativeLengths(openf1Points);
   const lapDistance = traveled[traveled.length-1] || 1;
   const openf1Norm = normalizeScale(translateToOrigin(openf1Points));
@@ -156,12 +173,12 @@ export function projectTelemetry(trackCoords, openf1Telemetry) {
   // 4. Find best rotation (tests both normal and mirrored orientations)
   const alignment = findBestRotation(trackNorm, openf1Norm, trackCum, trackTotal);
   const bestPoints = alignment.mirrored
-    ? openf1Norm.map(([x, y]) => [x, -y])
+    ? openf1Norm.map(([x, y]): Point => [x, -y])
     : openf1Norm;
   const rotatedOpenf1 = rotatePoints(bestPoints, alignment.angle);
 
   // 5. For each OpenF1 point, find nearest point on track
-  const projected = openf1Telemetry.map((sample, i) => {
+  const projected = openf1Telemetry.map((sample, i): ProjectedSample & { distance: number } => {
     const normPoint = rotatedOpenf1[i];
     const { t, distance } = nearestPointOnPolyline(normPoint, trackNorm, trackCum, trackTotal);
 
@@ -200,12 +217,12 @@ export function projectTelemetry(trackCoords, openf1Telemetry) {
 /**
  * Bin projected telemetry into N evenly-spaced buckets along the track.
  */
-export function binTelemetry(projected, numBins = 100) {
+export function binTelemetry(projected: ProjectedSample[], numBins = 100): TelemetryBin[] {
   const bins = new Array(numBins).fill(null).map(() => ({
-    speeds: [],
-    throttles: [],
-    brakes: [],
-    drs: [],
+    speeds: [] as number[],
+    throttles: [] as number[],
+    brakes: [] as number[],
+    drs: [] as number[],
   }));
 
   for (const p of projected) {
@@ -228,17 +245,14 @@ export function binTelemetry(projected, numBins = 100) {
 }
 
 /**
- * Map a speed value to a color on a blue → yellow → red gradient.
- */
-/**
  * Catmull-Rom cubic interpolation for smooth telemetry scrubbing.
  * At 3.7Hz sampling, linear interpolation makes the car appear segmented.
  * This provides smooth speed/throttle transitions between data points.
  */
-const sortedSamples = new WeakMap();
-export function interpolateSample(projected, progress) {
-  if (!sortedSamples.has(projected)) sortedSamples.set(projected,[...projected].sort((a,b) => a.progress-b.progress));
-  projected = sortedSamples.get(projected);
+const sortedSamples = new WeakMap<readonly ProjectedSample[], ProjectedSample[]>();
+export function interpolateSample(samples: readonly ProjectedSample[], progress: number): InterpolatedSample {
+  let projected = sortedSamples.get(samples);
+  if (!projected) { projected = [...samples].sort((a,b) => a.progress-b.progress); sortedSamples.set(samples, projected); }
   const n = projected.length;
   if (n === 0) return { speed: 0, throttle: 0, brake: 0, drs: 0, gear: 0 };
   if (n === 1) return projected[0];
@@ -284,10 +298,11 @@ export function interpolateSample(projected, progress) {
   };
 }
 
-export function speedToColor(speed, minSpeed = 0, maxSpeed = 350) {
+/** Map a speed value to a color on a blue → yellow → red gradient. */
+export function speedToColor(speed: number, minSpeed = 0, maxSpeed = 350): string {
   const t = Math.max(0, Math.min(1, (speed - minSpeed) / (maxSpeed - minSpeed)));
 
-  let r, g, b;
+  let r: number, g: number, b: number;
   if (t < 0.5) {
     const s = t * 2;
     r = Math.round(255 * s);

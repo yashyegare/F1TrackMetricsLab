@@ -1,12 +1,12 @@
 import { beforeEach, afterEach, describe, it, expect, vi } from 'vitest';
 const memory = vi.hoisted(() => new Map());
 vi.mock('idb-keyval',() => ({get:vi.fn(async key => memory.get(key)),set:vi.fn(async (key,value) => memory.set(key,value)),del:vi.fn(async key => memory.delete(key)),keys:vi.fn(async () => [...memory.keys()])}));
-import { fetchAPI, cacheKey, oldestFirst } from '../apiClient';
+import { fetchAPI, cacheKey, oldestFirst, clearMemoryCache, memoryCacheStats } from '../apiClient';
 import { get,set } from 'idb-keyval';
 const rows = [{driver_number:1,full_name:'Driver One'}];
 const response = (body:unknown,status=200,headers={}) => ({ok:status===200,status,json:async () => body,headers:new Headers(headers)});
 describe('validated request lifecycle',() => {
-  beforeEach(() => {memory.clear();vi.stubGlobal('fetch',vi.fn());});
+  beforeEach(() => {memory.clear();clearMemoryCache();vi.mocked(get).mockClear();vi.stubGlobal('fetch',vi.fn());});
   afterEach(() => {vi.useRealTimers();vi.unstubAllGlobals();});
   it('deduplicates matching requests and caches valid results',async () => {
     vi.mocked(fetch).mockResolvedValue(response(rows) as Response);
@@ -67,5 +67,41 @@ describe('validated request lifecycle',() => {
   it('evicts by timestamp rather than alphabetic key',() => {
     expect(oldestFirst([['z',{ts:1,bytes:1,data:[]}],['a',{ts:2,bytes:1,data:[]}]]).map(([key]) => key)).toEqual(['z','a']);
     expect(cacheKey('drivers',{b:2,a:1})).toBe(cacheKey('drivers',{a:1,b:2}));
+  });
+  it('answers a repeat request from memory without reading IndexedDB again',async () => {
+    vi.mocked(fetch).mockResolvedValue(response(rows) as Response);
+    const first=await fetchAPI('drivers',{session_key:20});
+    vi.mocked(get).mockClear();
+    const second=await fetchAPI('drivers',{session_key:20});
+    expect(second).toBe(first);expect(get).not.toHaveBeenCalled();expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it('lets memory entries expire and falls back to the persistent cache',async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetch).mockResolvedValue(response(rows) as Response);
+    await fetchAPI('drivers',{session_key:21});
+    vi.mocked(get).mockClear();
+    await vi.advanceTimersByTimeAsync(10*60*1000+1);
+    expect(await fetchAPI('drivers',{session_key:21})).toEqual(rows);
+    expect(get).toHaveBeenCalled();expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it('warms memory from an IndexedDB hit',async () => {
+    memory.set(cacheKey('drivers',{session_key:22}),{data:rows,ts:Date.now(),bytes:100});
+    await fetchAPI('drivers',{session_key:22});
+    vi.mocked(get).mockClear();
+    await fetchAPI('drivers',{session_key:22});
+    expect(get).not.toHaveBeenCalled();expect(fetch).not.toHaveBeenCalled();
+  });
+  it('evicts the least recently used entries beyond its bound',async () => {
+    vi.mocked(fetch).mockImplementation(async () => response(rows) as Response);
+    for (let i=0;i<60;i++) await fetchAPI('drivers',{session_key:100+i});
+    expect(memoryCacheStats().entries).toBe(48);
+    vi.mocked(get).mockClear();
+    await fetchAPI('drivers',{session_key:100});
+    expect(get).toHaveBeenCalled();
+  });
+  it('never caches failed responses in memory',async () => {
+    vi.mocked(fetch).mockResolvedValue(response({error:'invalid'}) as Response);
+    await expect(fetchAPI('drivers',{session_key:23})).rejects.toThrow();
+    expect(memoryCacheStats().entries).toBe(0);
   });
 });

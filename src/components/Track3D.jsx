@@ -1,12 +1,15 @@
 import { useGraphicsQuality } from '../hooks/useGraphicsQuality';
 import React, { useMemo, useRef, useCallback, useEffect } from 'react';
-import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { OrbitControls, Html, Line, Grid, ContactShadows, Billboard, Text } from '@react-three/drei';
+import { useFrame, useThree } from '@react-three/fiber';
+import { OrbitControls, Html, Line, Billboard, Text } from '@react-three/drei';
 // postprocessing deferred — peer dep conflicts with current R3F version
 import * as THREE from 'three';
 import { getCachedEdges, getCachedRibbonGeometry } from '../utils/ribbonCache';
-import { detectStraights } from '../utils/drsDetect';
 import { speedToColor, interpolateSample } from '../utils/telemetryProject';
+import { buildCumulativeDist3D, interpolateAlongPath3D as interpolateOnPath, groundDiagonal, framingCamera } from '../utils/path3d';
+import { useDrsLines, useFramingCamera } from '../hooks/useSceneSetup';
+import { useWebGLContextLoss } from '../hooks/useWebGLContextLoss';
+import { SceneCanvas, SceneLights, SceneFloor } from './scene/SceneStage';
 
 // --- Elevation computation ---------------------------------------------------
 
@@ -27,43 +30,10 @@ function computeElevation(points, corners, altitudeMeters) {
   return raw;
 }
 
-// --- 3D cumulative distances -------------------------------------------------
-
-function buildCumulativeDist3D(points, elevation) {
-  const cumulative = [0];
-  let total = 0;
-  for (let i = 1; i < points.length; i++) {
-    const dx = points[i][0] - points[i - 1][0];
-    const dy = (elevation[i] ?? 0) - (elevation[i - 1] ?? 0);
-    const dz = points[i][1] - points[i - 1][1];
-    total += Math.hypot(dx, dy, dz);
-    cumulative.push(total);
-  }
-  // Close loop
-  const dx = points[0][0] - points[points.length - 1][0];
-  const dy = (elevation[0] ?? 0) - (elevation[points.length - 1] ?? 0);
-  const dz = points[0][1] - points[points.length - 1][1];
-  total += Math.hypot(dx, dy, dz);
-  return { cumulative, total };
-}
-
-function interpolateAlongPath3D(points, elevation, cumulative, total, ratio) {
-  if (points.length === 0 || total === 0) return [0, 0, 0];
-  const targetDist = (((ratio % 1) + 1) % 1) * total;
-  let i = 1;
-  while (i < cumulative.length && cumulative[i] < targetDist) i++;
-  if (i >= points.length) i = points.length - 1;
-  const prev = points[i - 1];
-  const curr = points[i];
-  const segStart = cumulative[i - 1];
-  const segEnd = cumulative[i];
-  const segLen = segEnd - segStart || 1;
-  const segRatio = Math.min(1, Math.max(0, (targetDist - segStart) / segLen));
-  const x = prev[0] + (curr[0] - prev[0]) * segRatio;
-  const y0 = (elevation[i - 1] ?? 0) + ((elevation[i] ?? 0) - (elevation[i - 1] ?? 0)) * segRatio;
-  const z = prev[1] + (curr[1] - prev[1]) * segRatio;
-  return [x, y0 + 0.15, z];
-}
+// Car marker sits slightly above the ribbon surface (scene units are meters).
+const CAR_LIFT = 0.15;
+const interpolateAlongPath3D = (points, elevation, cumulative, total, ratio) =>
+  interpolateOnPath(points, elevation, cumulative, total, ratio, CAR_LIFT);
 
 // --- Checker texture ---------------------------------------------------------
 
@@ -345,13 +315,7 @@ function TrackScene({ detail, accentColor, altitude, circuitId, drsZones = 0, sh
   const { camera } = useThree();
   const prevCircuitRef = useRef(circuitId);
 
-  const bbox = useMemo(() => {
-    const xs = points.map((p) => p[0]);
-    const zs = points.map((p) => p[1]);
-    return { width: Math.max(...xs) - Math.min(...xs), depth: Math.max(...zs) - Math.min(...zs) };
-  }, [points]);
-
-  const diag = Math.hypot(bbox.width, bbox.depth) || 1000;
+  const diag = useMemo(() => groundDiagonal(points) || 1000, [points]);
   const trackWidth = Math.min(Math.max(diag * 0.006, 40), 220);
   const poleHeight = Math.min(Math.max(diag * 0.02, 26), 90);
 
@@ -359,10 +323,7 @@ function TrackScene({ detail, accentColor, altitude, circuitId, drsZones = 0, sh
   useEffect(() => {
     if (prevCircuitRef.current === circuitId) return;
     prevCircuitRef.current = circuitId;
-    const radius = (diag / 2) * 1.25;
-    const distance = radius / Math.sin((42 / 2) * (Math.PI / 180));
-    const dir = new THREE.Vector3(0.5, 0.8, 0.5).normalize().multiplyScalar(distance);
-    const targetPos = dir;
+    const targetPos = new THREE.Vector3(...framingCamera(diag, 1).position);
     const targetLook = new THREE.Vector3(0, 0, 0);
     const startPos = camera.position.clone();
     const startTarget = controlsRef.current?.target.clone() || new THREE.Vector3();
@@ -400,33 +361,7 @@ function TrackScene({ detail, accentColor, altitude, circuitId, drsZones = 0, sh
   );
   const startElev = elevation[0] ?? 0;
 
-  // DRS zone detection
-  const drsSegments = useMemo(() => {
-    if (drsZones <= 0) return [];
-    return detectStraights(points, drsZones);
-  }, [points, drsZones]);
-
-  const drsLines = useMemo(() => {
-    if (drsSegments.length === 0) return [];
-    return drsSegments
-      .filter(s => s.drs)
-      .map(seg => {
-        const pts = [];
-        if (seg.start <= seg.end) {
-          for (let i = seg.start; i <= seg.end; i++) {
-            pts.push([points[i][0], (elevation[i] ?? 0) + 0.12, points[i][1]]);
-          }
-        } else {
-          for (let i = seg.start; i < points.length; i++) {
-            pts.push([points[i][0], (elevation[i] ?? 0) + 0.12, points[i][1]]);
-          }
-          for (let i = 0; i <= seg.end; i++) {
-            pts.push([points[i][0], (elevation[i] ?? 0) + 0.12, points[i][1]]);
-          }
-        }
-        return pts;
-      });
-  }, [drsSegments, points, elevation]);
+  const drsLines = useDrsLines(points, elevation, drsZones, 0.12);
 
   // Camera sync: broadcast position on change, apply external changes
   const broadcastCamera = useCallback(() => {
@@ -496,9 +431,7 @@ function TrackScene({ detail, accentColor, altitude, circuitId, drsZones = 0, sh
 
   return (
     <>
-      <ambientLight intensity={0.55} />
-      <directionalLight position={[diag * 0.6, diag * 0.9, diag * 0.35]} intensity={1.15} />
-      <directionalLight position={[-diag * 0.5, diag * 0.4, -diag * 0.4]} intensity={0.35} />
+      <SceneLights diag={diag} />
 
       <mesh geometry={ribbonGeometry} receiveShadow>
         <meshStandardMaterial color="#2a2a2f" roughness={0.9} metalness={0.05} side={THREE.DoubleSide} />
@@ -549,20 +482,7 @@ function TrackScene({ detail, accentColor, altitude, circuitId, drsZones = 0, sh
         </Text>
       </Billboard>
 
-      <Grid
-        position={[0, -0.4, 0]}
-        args={[diag * 3, diag * 3]}
-        cellSize={diag * 0.05}
-        cellThickness={0.5}
-        cellColor="#242428"
-        sectionSize={diag * 0.25}
-        sectionThickness={1}
-        sectionColor="#3a3a42"
-        fadeDistance={diag * 2.6}
-        fadeStrength={1.2}
-        infiniteGrid
-      />
-      {graphics.shadows && <ContactShadows position={[0, -0.35, 0]} opacity={0.5} scale={diag * 2.4} blur={2.2} far={diag * 0.6} />}
+      <SceneFloor diag={diag} gridY={-0.4} shadowY={-0.35} shadowOpacity={0.5} />
 
       <OrbitControls
         ref={controlsRef}
@@ -585,52 +505,15 @@ export default function Track3D({
   sharedCameraRef, instanceId, animSpeed = 0, animPaused = false,
   canvasRef: externalCanvasRef, telemetry = null, sharedProgressRef = null, onContextLost,
 }) {
-  const graphics = useGraphicsQuality();
   const { points } = detail;
-
-  // Listen for WebGL context loss and notify parent ErrorBoundary
-  useEffect(() => {
-    const el = externalCanvasRef?.current;
-    if (!el || !onContextLost) return;
-    // Wait a tick for the R3F Canvas to mount its <canvas> element
-    let removeListener = () => {};
-    const timer = setTimeout(() => {
-      const canvas = el.querySelector('canvas');
-      if (!canvas) return;
-      const handler = () => onContextLost();
-      canvas.addEventListener('webglcontextlost', handler, { once: true });
-      // Cleanup: remove listener if component unmounts before context loss
-      removeListener = () => canvas.removeEventListener('webglcontextlost', handler);
-    }, 500);
-    return () => { clearTimeout(timer); removeListener(); };
-  }, [externalCanvasRef, onContextLost]);
-
-  const camera = useMemo(() => {
-    const xs = points.map((p) => p[0]);
-    const zs = points.map((p) => p[1]);
-    const width = Math.max(...xs) - Math.min(...xs);
-    const depth = Math.max(...zs) - Math.min(...zs);
-    const diag = Math.hypot(width, depth) || 1000;
-    const fovDeg = 42;
-    const radius = (diag / 2) * 1.25;
-    const distance = radius / Math.sin((fovDeg / 2) * (Math.PI / 180));
-    const dir = new THREE.Vector3(0.5, 0.8, 0.5).normalize().multiplyScalar(distance);
-    return {
-      position: [dir.x, dir.y, dir.z],
-      fov: fovDeg,
-      near: 1,
-      far: distance * 20,
-      distance,
-    };
-  }, [points]);
+  // Tell the parent ErrorBoundary if the GPU drops this canvas.
+  useWebGLContextLoss(externalCanvasRef, onContextLost);
+  const diag = useMemo(() => groundDiagonal(points) || 1000, [points]);
+  const camera = useFramingCamera(diag, 1);
 
   return (
     <div className="track3d-canvas-wrap" ref={externalCanvasRef} style={{ height }} role="img" aria-label={`${detail.corners.length}-corner ${detail.direction} track 3D visualization`}>
-      <Canvas
-        dpr={[1, graphics.maxDpr]}
-        gl={{ preserveDrawingBuffer: true }}
-        camera={{ position: camera.position, fov: camera.fov, near: camera.near, far: camera.far }}
-      >
+      <SceneCanvas camera={camera}>
         <TrackScene
           detail={detail}
           accentColor={accentColor}
@@ -644,7 +527,7 @@ export default function Track3D({
           telemetry={telemetry}
           sharedProgressRef={sharedProgressRef}
         />
-      </Canvas>
+      </SceneCanvas>
     </div>
   );
 }
